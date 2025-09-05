@@ -1,0 +1,393 @@
+--// Services
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local Camera = workspace.CurrentCamera
+
+--// Player
+local LocalPlayer = Players.LocalPlayer
+local function getCharacter() return LocalPlayer.Character end
+local function getHumanoid()
+    local char = getCharacter()
+    return char and char:FindFirstChildOfClass("Humanoid") or nil
+end
+
+--// Load Rayfield (UI)
+local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
+
+local Window = Rayfield:CreateWindow({
+    Name = "Tubers93 Script",
+    LoadingTitle = "Tubers93 Controls",
+    LoadingSubtitle = "Lock-On + Movement Controls",
+    ConfigurationSaving = { Enabled = false },
+    KeySystem = false,
+    Theme = {
+        AccentColor = Color3.fromRGB(255,255,0),
+        Background = Color3.fromRGB(40,40,40),
+        TopbarColor = Color3.fromRGB(255,255,0),
+        TextColor = Color3.fromRGB(0,0,0),
+        ElementBackground = Color3.fromRGB(70,70,70),
+        ElementBorder = Color3.fromRGB(255,255,0),
+        SliderBackground = Color3.fromRGB(255,255,0),
+        SliderFill = Color3.fromRGB(255,230,0),
+    }
+})
+
+--// Tabs
+local MainTab = Window:CreateTab("Main")
+local LockTab = Window:CreateTab("Lock-On")
+
+--// Defaults
+local originalWalkSpeed, originalJumpPower = 16, 50
+local function setDefaultsFromHumanoid()
+    local h = getHumanoid()
+    if h then
+        originalWalkSpeed = h.WalkSpeed
+        originalJumpPower = h.JumpPower
+    end
+end
+
+--// Feature flags
+local InfiniteJumpEnabled = false
+local NoclipEnabled = false
+local NoclipConnection = nil
+
+--// LOCK-ON VARIABLES
+local LockOnEnabled = false
+local CurrentTarget = nil
+local TargetIndicator = nil
+local LockOnConnection = nil
+local LastTargetPos = nil
+local TargetVelocity = Vector3.new()
+
+-- Lock-on settings (modifiable via UI)
+local MAX_LOCK_DISTANCE = 200
+local LOCK_ON_ANGLE = 60
+local TRACKING_SPEED = 12 -- smoothing multiplier (higher = snappier)
+
+--// UI: MAIN CONTROLS
+MainTab:CreateSlider({
+    Name = "Walk Speed",
+    Range = {16, 500},
+    Increment = 1,
+    CurrentValue = originalWalkSpeed,
+    Callback = function(v)
+        local h = getHumanoid()
+        if h then h.WalkSpeed = v end
+    end
+})
+
+MainTab:CreateSlider({
+    Name = "Jump Power",
+    Range = {50, 500},
+    Increment = 1,
+    CurrentValue = originalJumpPower,
+    Callback = function(v)
+        local h = getHumanoid()
+        if h then h.JumpPower = v end
+    end
+})
+
+MainTab:CreateButton({
+    Name = "Reset to Default",
+    Callback = function()
+        local h = getHumanoid()
+        if h then
+            h.WalkSpeed = originalWalkSpeed
+            h.JumpPower = originalJumpPower
+        end
+    end
+})
+
+MainTab:CreateToggle({
+    Name = "Infinite Jump",
+    CurrentValue = false,
+    Callback = function(v)
+        InfiniteJumpEnabled = v
+    end
+})
+
+MainTab:CreateToggle({
+    Name = "Noclip",
+    CurrentValue = false,
+    Callback = function(v)
+        NoclipEnabled = v
+        if v then
+            if NoclipConnection then NoclipConnection:Disconnect() end
+            NoclipConnection = RunService.Stepped:Connect(function()
+                local char = getCharacter()
+                if char then
+                    for _, part in ipairs(char:GetDescendants()) do
+                        if part:IsA("BasePart") then
+                            part.CanCollide = false
+                        end
+                    end
+                end
+            end)
+        else
+            if NoclipConnection then 
+                NoclipConnection:Disconnect() 
+                NoclipConnection = nil 
+            end
+            local char = getCharacter()
+            if char then
+                for _, part in ipairs(char:GetDescendants()) do
+                    if part:IsA("BasePart") then
+                        part.CanCollide = true
+                    end
+                end
+            end
+        end
+    end
+})
+
+--// VISIBILITY CHECK (no walls)
+local function TargetVisible(targetPos, targetChar)
+    local camPos = Camera.CFrame.Position
+    local dir = targetPos - camPos
+    local params = RaycastParams.new()
+    params.FilterDescendantsInstances = { getCharacter() } -- ignore local character only
+    params.FilterType = Enum.RaycastFilterType.Blacklist
+    local result = workspace:Raycast(camPos, dir, params)
+    -- Visible if ray hits nothing OR hits the target's character
+    return (not result) or result.Instance:IsDescendantOf(targetChar)
+end
+
+--// FIND CLOSEST VISIBLE TARGET IN FOV
+local function GetClosestTarget()
+    local closest, closestDist = nil, math.huge
+    local camPos = Camera.CFrame.Position
+    local camLook = Camera.CFrame.LookVector
+
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer and plr.Character then
+            local root = plr.Character:FindFirstChild("HumanoidRootPart")
+            local hum = plr.Character:FindFirstChildOfClass("Humanoid")
+            if root and hum and hum.Health > 0 then
+                local tPos = root.Position
+                local dist = (camPos - tPos).Magnitude
+                if dist <= MAX_LOCK_DISTANCE then
+                    local dir = (tPos - camPos).Unit
+                    local angle = math.deg(math.acos(math.clamp(camLook:Dot(dir), -1, 1)))
+                    if angle <= LOCK_ON_ANGLE and TargetVisible(tPos, plr.Character) then
+                        if dist < closestDist then
+                            closest = plr
+                            closestDist = dist
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return closest
+end
+
+--// INDICATOR (yellow ring)
+local function CreateIndicator()
+    if TargetIndicator then TargetIndicator:Destroy() end
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "LockOnGui"
+    gui.ResetOnSpawn = false
+    gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+
+    local indicator = Instance.new("Frame")
+    indicator.Name = "TargetIndicator"
+    indicator.Size = UDim2.fromOffset(80, 80)
+    indicator.AnchorPoint = Vector2.new(0.5, 0.5)
+    indicator.BackgroundTransparency = 1
+    indicator.Parent = gui
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = Color3.fromRGB(255, 255, 0)
+    stroke.Thickness = 4
+    stroke.Parent = indicator
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(1, 0)
+    corner.Parent = indicator
+
+    -- subtle pulse
+    local pulse = TweenInfo.new(0.6, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true)
+    TweenService:Create(stroke, pulse, {Thickness = 2}):Play()
+
+    TargetIndicator = indicator
+end
+
+local function RemoveIndicator()
+    if TargetIndicator then
+        TargetIndicator.Parent:Destroy()
+        TargetIndicator = nil
+    end
+end
+
+--// TRACK TARGET (uses dt, no yield)
+local function TrackTarget(dt)
+    if not CurrentTarget or not CurrentTarget.Character then return false end
+    local root = CurrentTarget.Character:FindFirstChild("HumanoidRootPart")
+    local hum = CurrentTarget.Character:FindFirstChildOfClass("Humanoid")
+    if not root or not hum or hum.Health <= 0 then return false end
+
+    local tPos = root.Position
+    if not TargetVisible(tPos, CurrentTarget.Character) then return false end
+
+    -- velocity estimate
+    if LastTargetPos then
+        if dt > 0 then
+            TargetVelocity = (tPos - LastTargetPos) / dt
+        end
+    end
+    LastTargetPos = tPos
+
+    -- simple prediction
+    local predicted = tPos + TargetVelocity * 0.20
+    local currentCFrame = Camera.CFrame
+    local desired = CFrame.lookAt(currentCFrame.Position, predicted)
+    local alpha = math.clamp(TRACKING_SPEED * dt, 0, 1)
+    Camera.CFrame = currentCFrame:Lerp(desired, alpha)
+
+    -- indicator position + scale
+    if TargetIndicator then
+        local screenPos, onScreen = Camera:WorldToViewportPoint(tPos + Vector3.new(0, 2, 0))
+        if onScreen and screenPos.Z > 0 then
+            TargetIndicator.Visible = true
+            TargetIndicator.Position = UDim2.new(screenPos.X / Camera.ViewportSize.X, 0, screenPos.Y / Camera.ViewportSize.Y, 0)
+            local dist = (Camera.CFrame.Position - tPos).Magnitude
+            local scale = math.clamp(100 / dist, 0.6, 2)
+            TargetIndicator.Size = UDim2.fromOffset(80 * scale, 80 * scale)
+        else
+            TargetIndicator.Visible = false
+        end
+    end
+
+    return true
+end
+
+--// START / STOP / TOGGLE
+local function StopLockOn()
+    if LockOnConnection then 
+        LockOnConnection:Disconnect() 
+        LockOnConnection = nil 
+    end
+    RemoveIndicator()
+    CurrentTarget = nil
+    LastTargetPos = nil
+    TargetVelocity = Vector3.new()
+end
+
+local function StartLockOn()
+    CurrentTarget = GetClosestTarget()
+    if not CurrentTarget then
+        StopLockOn()
+        return
+    end
+    CreateIndicator()
+
+    if LockOnConnection then 
+        LockOnConnection:Disconnect() 
+    end
+    
+    LockOnConnection = RunService.Heartbeat:Connect(function(dt)
+        if not LockOnEnabled then
+            StopLockOn()
+            return
+        end
+        
+        -- track; if fails, auto-swap to next visible; if none, stop
+        if not TrackTarget(dt) then
+            CurrentTarget = GetClosestTarget()
+            if not CurrentTarget then
+                StopLockOn()
+            end
+        end
+    end)
+end
+
+local function ToggleLockOn()
+    LockOnEnabled = not LockOnEnabled
+    if LockOnEnabled then 
+        StartLockOn() 
+    else 
+        StopLockOn() 
+    end
+end
+
+--// UI: LOCK-ON CONTROLS
+LockTab:CreateToggle({
+    Name = "Lock-On (press L too)",
+    CurrentValue = false,
+    Callback = function(v)
+        LockOnEnabled = v
+        if v then
+            StartLockOn()
+        else
+            StopLockOn()
+        end
+    end
+})
+
+LockTab:CreateSlider({
+    Name = "Max Distance",
+    Range = {50, 600},
+    Increment = 10,
+    CurrentValue = MAX_LOCK_DISTANCE,
+    Callback = function(v) MAX_LOCK_DISTANCE = v end
+})
+
+LockTab:CreateSlider({
+    Name = "Lock Angle (FOV)",
+    Range = {10, 180},
+    Increment = 5,
+    CurrentValue = LOCK_ON_ANGLE,
+    Callback = function(v) LOCK_ON_ANGLE = v end
+})
+
+LockTab:CreateSlider({
+    Name = "Tracking Speed",
+    Range = {1, 30},
+    Increment = 1,
+    CurrentValue = TRACKING_SPEED,
+    Callback = function(v) TRACKING_SPEED = v end
+})
+
+--// INFINITE JUMP
+UserInputService.JumpRequest:Connect(function()
+    if InfiniteJumpEnabled then
+        local h = getHumanoid()
+        if h then h:ChangeState(Enum.HumanoidStateType.Jumping) end
+    end
+end)
+
+--// Keyboard shortcut for lock-on toggle
+UserInputService.InputBegan:Connect(function(input, gp)
+    if not gp and input.KeyCode == Enum.KeyCode.L then
+        ToggleLockOn()
+    end
+end)
+
+--// Character handling
+local function onCharacterAdded(char)
+    -- refresh defaults on new humanoid
+    task.spawn(function()
+        local h = char:WaitForChild("Humanoid", 5)
+        if h then
+            task.wait(0.1)
+            setDefaultsFromHumanoid()
+            h.Died:Connect(function()
+                LockOnEnabled = false
+                StopLockOn()
+            end)
+        end
+    end)
+end
+
+-- Initialize
+if LocalPlayer.Character then
+    onCharacterAdded(LocalPlayer.Character)
+end
+LocalPlayer.CharacterAdded:Connect(onCharacterAdded)
+
+-- Set initial defaults if already spawned
+if getHumanoid() then 
+    setDefaultsFromHumanoid() 
+end
